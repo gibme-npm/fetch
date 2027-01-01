@@ -1,6 +1,6 @@
 {
   "name": "@gibme/fetch",
-  "version": "24.0.0",
+  "version": "24.0.1",
   "description": "A simple wrapper that extends functionality around the fetch interface",
   "main": "dist/node.js",
   "types": "dist/node.d.ts",

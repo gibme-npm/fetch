@@ -18,12 +18,17 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 
-import { describe, it, before } from 'node:test';
+import { describe, it, before, after } from 'node:test';
 import assert from 'assert';
+import { createServer, type Server } from 'node:http';
+import { randomUUID } from 'node:crypto';
+import type { AddressInfo } from 'node:net';
 import fetch from '../src/node';
 import { HTTP_METHODS, HTTP_METHOD_BODY_REMOVE, toURLSearchParams } from '../src/helpers';
 
-const WEBHOOK_SITE_UNSUPPORTED = [
+// Methods the fetch spec forbids clients from sending (undici rejects them),
+// so they cannot be exercised against any echo endpoint and are skipped.
+const UNSUPPORTED_METHODS = [
     'CONNECT',
     'TRACE',
     'PROPFIND',
@@ -44,16 +49,18 @@ const WEBHOOK_SITE_UNSUPPORTED = [
 ];
 
 describe('Unit Tests', async () => {
-    const base_url = 'https://webhook.site';
+    // In-process echo server replacing the former external webhook.site
+    // dependency: POST /token mints a token, {METHOD} /{token} records the
+    // request, and GET /token/{token}/requests returns them newest-first.
+    const recorded = new Map<string, { method: string; content: string }[]>();
+    let server: Server;
+    let base_url = '';
     let token = '';
     const headers = {
         accept: 'application/json',
         'content-type': 'application/json',
         'X-Test': 'true'
     };
-
-    const sleep = async (ms: number) => new Promise(
-        resolve => setTimeout(resolve, ms));
 
     const fetchRequests = async (formData = false): Promise<{
         method: string,
@@ -95,6 +102,58 @@ describe('Unit Tests', async () => {
     };
 
     before(async () => {
+        server = createServer((request, response) => {
+            const chunks: Buffer[] = [];
+
+            request.on('data', chunk => chunks.push(chunk));
+            request.on('end', () => {
+                const url = request.url ?? '/';
+                const json = (status: number, payload: unknown) => {
+                    response.writeHead(status, { 'content-type': 'application/json' });
+                    response.end(JSON.stringify(payload));
+                };
+
+                // mint a token
+                if (request.method === 'POST' && url === '/token') {
+                    const uuid = randomUUID();
+
+                    recorded.set(uuid, []);
+
+                    return json(200, { uuid });
+                }
+
+                // retrieve recorded requests (newest first)
+                const retrieve = url.match(/^\/token\/([^/]+)\/requests/);
+
+                if (request.method === 'GET' && retrieve) {
+                    const list = recorded.get(retrieve[1]) ?? [];
+
+                    return json(200, { data: [...list].reverse() });
+                }
+
+                // record an echoed request
+                const echo = url.match(/^\/([^/?]+)$/);
+
+                if (echo && recorded.has(echo[1])) {
+                    recorded.get(echo[1])?.push({
+                        method: request.method ?? '',
+                        content: Buffer.concat(chunks).toString('utf8')
+                    });
+
+                    return json(200, { ok: true });
+                }
+
+                response.writeHead(404);
+                response.end();
+            });
+        });
+
+        await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+
+        const { port } = server.address() as AddressInfo;
+
+        base_url = `http://127.0.0.1:${port}`;
+
         const response = await fetch(`${base_url}/token`, {
             method: 'POST',
             headers
@@ -105,16 +164,17 @@ describe('Unit Tests', async () => {
         }
 
         token = (await response.json()).uuid;
+    });
 
-        console.log('%s/#!/%s', base_url, token);
-
-        await sleep(2000);
+    after(async () => {
+        await new Promise<void>((resolve, reject) =>
+            server.close(error => error ? reject(error) : resolve()));
     });
 
     describe('JSON Tests', async () => {
         for (const method of HTTP_METHODS) {
             it(method, { skip: false }, async (t) => {
-                if (WEBHOOK_SITE_UNSUPPORTED.includes(method)) {
+                if (UNSUPPORTED_METHODS.includes(method)) {
                     return t.skip('Unsupported HTTP method');
                 }
 
@@ -127,8 +187,6 @@ describe('Unit Tests', async () => {
                 });
 
                 assert.ok(response.ok);
-
-                await sleep(2000);
 
                 const validation = await fetchRequests();
 
@@ -146,7 +204,7 @@ describe('Unit Tests', async () => {
     describe('Form Data Tests', async () => {
         for (const method of HTTP_METHODS) {
             it(method, { skip: false }, async (t) => {
-                if (WEBHOOK_SITE_UNSUPPORTED.includes(method)) {
+                if (UNSUPPORTED_METHODS.includes(method)) {
                     return t.skip('Unsupported HTTP method');
                 }
 
@@ -159,8 +217,6 @@ describe('Unit Tests', async () => {
                 });
 
                 assert.ok(response.ok);
-
-                await sleep(2000);
 
                 const validation = await fetchRequests(true);
 
